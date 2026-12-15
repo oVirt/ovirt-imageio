@@ -159,27 +159,33 @@ class Backend:
                 raise
             log.exception("Error closing")
 
-    def extents(self, context="zero"):
+    def extents(self, context="zero", offset=0, length=None):
         if context not in ("zero", "dirty"):
             raise errors.UnsupportedOperation(
                 "Backend nbd does not support {} extents".format(context))
 
+        if length is None:
+            length = self._client.export_size - offset
+        if length <= 0:
+            return
+
         # If server does not support base:allocation, we can safely report one
         # data extent like other backends.
         if context == "zero" and not self._client.has_base_allocation:
-            yield extent.ZeroExtent(0, self._client.export_size, False, False)
+            yield extent.ZeroExtent(offset, length, False, False)
             return
 
         # If dirty extents are not available, client may be able to use zero
-        # extents for eficient download, so we should not fake the response.
+        # extents for efficient download, so we should not fake the response.
         if context == "dirty" and self._client.dirty_bitmap is None:
             raise errors.UnsupportedOperation(
                 "NBD export {!r} does not support dirty extents"
                 .format(self._client.export_name))
 
         dirty = context == "dirty"
-        start = 0
-        for ext in nbdutil.extents(self._client, dirty=dirty):
+        start = offset
+        for ext in nbdutil.extents(
+                self._client, offset=offset, length=length, dirty=dirty):
             if dirty:
                 yield extent.DirtyExtent(
                     start, ext.length, ext.dirty, ext.zero)

@@ -223,6 +223,9 @@ def test_size():
 def test_extents():
     m = memory.Backend(data=bytearray(b"data"))
     assert list(m.extents()) == [extent.ZeroExtent(0, 4, False, False)]
+    assert list(m.extents(offset=1, length=2)) == [
+        extent.ZeroExtent(1, 2, False, False)
+    ]
 
 
 def test_extents_dirty():

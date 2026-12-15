@@ -15,11 +15,13 @@ import ssl
 from .. import errors
 from .. import extent
 from .. import http
-from ..units import KiB
+from ..units import GiB, KiB
 
 from . common import CLOSED
 
 log = logging.getLogger("backends.http")
+
+EXTENTS_STEP = 4 * GiB
 
 
 def open(url, mode="r+", sparse=True, dirty=False, max_connections=8,
@@ -60,7 +62,6 @@ class Backend:
         self._read_timeout = read_timeout
         self._position = 0
         self._size = None
-        self._extents = {}
 
         # Initlized during connection.
         self._context = None
@@ -101,10 +102,8 @@ class Backend:
             backend._max_readers = self._max_readers
             backend._max_writers = self._max_writers
 
-            # Copy size and extents to save expensive EXTENTS calls.
+            # Copy known size.
             backend._size = self._size
-            for ctx in list(self._extents):
-                backend._extents[ctx] = self._extents[ctx].copy()
 
             return backend
         except Exception:
@@ -288,26 +287,29 @@ class Backend:
         if self._can_flush:
             self._patch({"op": "flush"})
 
-    def extents(self, context="zero"):
+    def extents(self, context="zero", offset=0, length=None):
         """
-        Get image extents, return iterator over received extents.
+        Get image extents, yielding them as bounded HTTP requests complete.
         """
         if context not in ("zero", "dirty"):
             raise RuntimeError("Invalid context: {}".format(context))
 
+        if length == 0:
+            return
+
         if not self._can_extents:
             if context == "zero":
-                yield extent.ZeroExtent(0, self.size(), False, False)
+                if length is None:
+                    length = self.size() - offset
+                if length > 0:
+                    yield extent.ZeroExtent(offset, length, False, False)
                 return
             else:
                 raise errors.UnsupportedOperation(
                     "Server does not support dirty extents")
 
-        if context not in self._extents:
-            self._extents[context] = list(self._get_extents(context))
-
-        for ext in self._extents[context]:
-            yield ext
+        yield from self._get_extents(
+            context, offset=offset, length=length)
 
     def tell(self):
         return self._position
@@ -505,24 +507,109 @@ class Backend:
 
         return options
 
-    def _get_extents(self, context):
-        self._con.request("GET", self.url.path + "/extents?context=" + context)
-        res = self._con.getresponse()
-        data = res.read()
+    def _get_extents(self, context, offset=0, length=None):
+        base_path = self.url.path + "/extents?context=" + context
+        requested_end = None if length is None else offset + length
+        known_end = requested_end
 
-        if res.status == http_client.NOT_FOUND:
-            raise errors.UnsupportedOperation(
-                "Server does not support {} extents: {}"
-                .format(context, data[:512]))
+        while known_end is None or offset < known_end:
+            step = EXTENTS_STEP
+            if known_end is not None:
+                step = min(step, known_end - offset)
+            if step <= 0:
+                return
 
-        if res.status != http_client.OK:
-            self._reraise(res.status, data)
+            path = "{}&start={}&length={}".format(
+                base_path, offset, step)
+            self._con.request("GET", path)
+            res = self._con.getresponse()
+            data = res.read()
 
-        extents = json.loads(data.decode("utf-8"))
+            if res.status == http_client.NOT_FOUND:
+                raise errors.UnsupportedOperation(
+                    "Server does not support {} extents: {}"
+                    .format(context, data[:512]))
 
-        cls = extent.ZeroExtent if context == "zero" else extent.DirtyExtent
+            if res.status == http_client.REQUESTED_RANGE_NOT_SATISFIABLE:
+                size = self._size_from_unsatisfied_range(res)
+                self._size = size
+                if offset >= size:
+                    return
+                known_end = (
+                    size if requested_end is None
+                    else min(requested_end, size)
+                )
+                continue
+
+            if res.status != http_client.OK:
+                self._reraise(res.status, data)
+
+            cls = (
+                extent.ZeroExtent
+                if context == "zero"
+                else extent.DirtyExtent
+            )
+            extents = [
+                cls.from_dict(item)
+                for item in json.loads(data.decode("utf-8"))
+            ]
+
+            if not extents:
+                self._size = offset
+                return
+
+            response_start = extents[0].start
+            response_end = extents[-1].start + extents[-1].length
+            requested_chunk_end = offset + step
+
+            # Older imageio servers ignore start/length and return all
+            # extents. Clip that response when the caller requested a subset,
+            # otherwise keep the original behavior.
+            if (response_start < offset
+                    or response_end > requested_chunk_end):
+                yield from self._clip_extents(
+                    extents, offset, requested_end)
+                self._size = response_end
+                return
+
+            for ext in extents:
+                yield ext
+
+            if response_end < requested_chunk_end:
+                self._size = response_end
+                return
+
+            offset = response_end
+
+    @staticmethod
+    def _clip_extents(extents, start, end):
         for ext in extents:
-            yield cls.from_dict(ext)
+            ext_end = ext.start + ext.length
+            if ext_end <= start:
+                continue
+            if end is not None and ext.start >= end:
+                break
+
+            clipped_start = max(ext.start, start)
+            clipped_end = ext_end if end is None else min(ext_end, end)
+            if clipped_start < clipped_end:
+                yield ext._replace(
+                    start=clipped_start,
+                    length=clipped_end - clipped_start)
+
+    @staticmethod
+    def _size_from_unsatisfied_range(res):
+        value = res.getheader("content-range")
+        prefix = "bytes */"
+        if value is None or not value.startswith(prefix):
+            raise RuntimeError(
+                "Missing or invalid Content-Range in 416 response: {!r}"
+                .format(value))
+        try:
+            return int(value[len(prefix):])
+        except ValueError:
+            raise RuntimeError(
+                "Invalid Content-Range in 416 response: {!r}".format(value))
 
     def _emulate_head(self):
         """

@@ -218,6 +218,21 @@ the transfer URL:
   are available only during an incremental backup. If not specified,
   defaults to `zero`.
 
+### Partial extents
+
+Clients may request extents for part of an image using the `start` and
+`length` query parameters:
+
+- `start`: byte offset from the start of the image. Defaults to 0.
+- `length`: number of image bytes covered by the extents response. If
+  omitted, extents are returned from `start` to the end of the image.
+
+Partial extents let clients enumerate large or highly fragmented images in
+bounded chunks and start processing each chunk before requesting the next one.
+
+Older imageio servers ignore unknown query parameters and return all extents.
+Clients should keep this behavior compatible.
+
 ### Zero extent
 
 Describes image content and allocation. If the `zero` flag is
@@ -282,6 +297,17 @@ Response:
     Content-Type: application/json
 
     [{"start": 0, "length": 107374182400, "zero": true, "hole": false}]
+
+Request zero extents for the first 4 GiB:
+
+    GET /images/{ticket-id}/extents?context=zero&start=0&length=4294967296
+
+Response:
+
+    HTTP/1.1 200 OK
+    Content-Type: application/json
+
+    [{"start": 0, "length": 4294967296, "zero": true, "hole": false}]
 
 Request dirty extents:
 

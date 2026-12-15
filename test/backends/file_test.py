@@ -643,6 +643,18 @@ def test_extents(user_file):
             extent.ZeroExtent(0, size, False, False)
         ]
 
+        assert list(f.extents(
+            offset=user_file.sector_size,
+            length=user_file.sector_size,
+        )) == [
+            extent.ZeroExtent(
+                user_file.sector_size,
+                user_file.sector_size,
+                False,
+                False,
+            )
+        ]
+
 
 def test_extents_dirty(user_file):
     with file.open(user_file.url, "r+", dirty=True) as f:

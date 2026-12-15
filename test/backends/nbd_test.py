@@ -274,6 +274,18 @@ def test_extents_zero(nbd_server, user_file, fmt):
                 5 * 1024**3 + len(data), 1024**3 - len(data), True, hole),
         ]
 
+        assert list(b.extents(
+            offset=5 * 1024**3,
+            length=len(data),
+        )) == [
+            extent.ZeroExtent(
+                5 * 1024**3,
+                len(data),
+                False,
+                False,
+            )
+        ]
+
 
 @pytest.mark.parametrize("fmt", ["raw", "qcow2"])
 def test_extents_dirty_not_availabe(nbd_server, fmt):

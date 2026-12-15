@@ -16,6 +16,7 @@ from ovirt_imageio._internal import ssl
 from ovirt_imageio._internal import uhttp
 from ovirt_imageio._internal import util
 
+from ovirt_imageio._internal.backends import http as http_backend
 from ovirt_imageio._internal.backends.http import Backend
 
 log = logging.getLogger("test")
@@ -156,8 +157,11 @@ class Daemon(Handler):
     and recently /extents resource.
     """
 
-    def __init__(self, http_server, uhttp_server=None, extents=True):
+    def __init__(
+            self, http_server, uhttp_server=None, extents=True,
+            partial_extents=False):
         super().__init__(http_server, uhttp_server)
+        self.partial_extents = partial_extents
 
         # zero and flush support was introduce with OPTIONS, so we always
         # support both.
@@ -198,7 +202,7 @@ class Daemon(Handler):
         if path == "ticket-id/extents":
             self.requests += 1
             context = req.query.get("context", "zero")
-            self._extents(resp, context)
+            self._extents(req, resp, context)
         else:
             super().get(req, resp, path)
 
@@ -225,15 +229,41 @@ class Daemon(Handler):
         else:
             raise http.Error(http.BAD_REQUEST, "Invalid PATCH request")
 
-    def _extents(self, resp, context):
+    def _extents(self, req, resp, context):
         # Older daemon considered "/extents" as part of the ticket id, and will
         # fail to authorize the request.
         if "extents" not in self.features:
             raise http.Error(http.FORBIDDEN, "No extents for you!")
         if context not in self.extents:
             raise http.Error(http.NOT_FOUND, "No dirty extents for you!")
+
+        extents = self.extents[context]
+        if self.partial_extents:
+            start = int(req.query.get("start", 0))
+            length = req.query.get("length")
+            if length is None:
+                end = len(self.image)
+            else:
+                end = start + int(length)
+                if end > len(self.image):
+                    raise http.Error(
+                        http.REQUESTED_RANGE_NOT_SATISFIABLE,
+                        "Requested extents range is beyond end of image",
+                        content_range="bytes */{}".format(len(self.image)))
+
+            partial = []
+            for ext in extents:
+                ext_end = ext["start"] + ext["length"]
+                if ext_end <= start or ext["start"] >= end:
+                    continue
+                item = ext.copy()
+                item["start"] = max(ext["start"], start)
+                item["length"] = min(ext_end, end) - item["start"]
+                partial.append(item)
+            extents = partial
+
         log.debug("EXTENTS context=%s", context)
-        resp.send_json(self.extents[context])
+        resp.send_json(extents)
 
     def _zero(self, msg):
         offset = msg["offset"]
@@ -583,6 +613,59 @@ def test_daemon_extents_dirty(http_server, uhttp_server):
         assert list(b.extents("dirty")) == [
             extent.DirtyExtent(0, chunk_size, True, False),
             extent.DirtyExtent(chunk_size, chunk_size, False, False),
+        ]
+
+
+def test_daemon_partial_extents(http_server, monkeypatch):
+    handler = Daemon(http_server, partial_extents=True)
+    step = len(handler.image) // 4
+    monkeypatch.setattr(http_backend, "EXTENTS_STEP", step)
+
+    with Backend(http_server.url, http_server.cafile) as b:
+        extents = list(b.extents())
+
+        assert b.size() == len(handler.image)
+        assert extents == [
+            extent.ZeroExtent(i, step, True, False)
+            for i in range(0, len(handler.image), step)
+        ]
+
+
+def test_daemon_partial_extents_subset(http_server, monkeypatch):
+    handler = Daemon(http_server, partial_extents=True)
+    step = len(handler.image) // 4
+    monkeypatch.setattr(http_backend, "EXTENTS_STEP", step)
+
+    with Backend(http_server.url, http_server.cafile) as b:
+        assert list(b.extents(offset=step, length=step)) == [
+            extent.ZeroExtent(step, step, True, False)
+        ]
+        assert b.size() == len(handler.image)
+
+
+def test_daemon_legacy_extents_ignores_partial_query(http_server, monkeypatch):
+    handler = Daemon(http_server)
+    step = len(handler.image) // 4
+    monkeypatch.setattr(http_backend, "EXTENTS_STEP", step)
+
+    with Backend(http_server.url, http_server.cafile) as b:
+        # Older server ignores start/length and returns the complete response.
+        # The client must accept this, clip it to the requested range, and stop
+        # after one request.
+        before = handler.requests
+        assert list(b.extents(offset=step, length=step)) == [
+            extent.ZeroExtent(step, step, True, False)
+        ]
+        assert handler.requests == before + 1
+
+
+def test_daemon_legacy_extents_exact_step(http_server, monkeypatch):
+    handler = Daemon(http_server)
+    monkeypatch.setattr(http_backend, "EXTENTS_STEP", len(handler.image))
+
+    with Backend(http_server.url, http_server.cafile) as b:
+        assert list(b.extents()) == [
+            extent.ZeroExtent(0, len(handler.image), True, False)
         ]
 
 
