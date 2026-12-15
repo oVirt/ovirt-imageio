@@ -143,11 +143,17 @@ class Backend:
     def block_size(self):
         return 1
 
-    def extents(self, context="zero"):
+    def extents(self, context="zero", offset=0, length=None):
         self._check_closed()
+        if length is None:
+            length = self.size() - offset
+        if length <= 0:
+            return
+        end = offset + length
+
         # If not configured, report single data extent.
         if not self._extents and context == "zero":
-            yield extent.ZeroExtent(0, self.size(), False, False)
+            yield extent.ZeroExtent(offset, length, False, False)
             return
 
         if context not in self._extents:
@@ -156,7 +162,16 @@ class Backend:
                 .format(self.name, context))
 
         for ext in self._extents[context]:
-            yield ext
+            ext_end = ext.start + ext.length
+            if ext_end <= offset:
+                continue
+            if ext.start >= end:
+                break
+
+            start = max(ext.start, offset)
+            stop = min(ext_end, end)
+            if start < stop:
+                yield ext._replace(start=start, length=stop - start)
 
     # Debugging interface
 

@@ -146,14 +146,19 @@ class Backend:
     def block_size(self):
         return self._block_size
 
-    def extents(self, context="zero"):
+    def extents(self, context="zero", offset=0, length=None):
         if context != "zero":
             raise errors.UnsupportedOperation(
                 "Backend {} does not support {} extents"
                 .format(self.name, context))
 
+        if length is None:
+            length = self.size() - offset
+        if length <= 0:
+            return
+
         # TODO: Use qemu-img map to get extents.
-        yield extent.ZeroExtent(0, self.size(), False, False)
+        yield extent.ZeroExtent(offset, length, False, False)
 
     # Debugging interface
 

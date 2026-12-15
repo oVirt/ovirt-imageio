@@ -38,14 +38,61 @@ class Handler:
             raise http.Error(
                 http.NOT_FOUND, "Ticket does not support dirty extents")
 
-        log.info("[%s] EXTENTS transfer=%s context=%s",
-                 req.client_addr, ticket.transfer_id, context)
+        start = _query_integer(req.query, "start", default=0)
+        length = _query_integer(req.query, "length", default=None)
+
+        image_size = min(ticket.size, ctx.backend.size())
+        if start > image_size:
+            raise http.Error(
+                http.REQUESTED_RANGE_NOT_SATISFIABLE,
+                "Requested start is beyond end of image",
+                content_range="bytes */{}".format(image_size))
+
+        if length is None:
+            length = image_size - start
+        elif start + length > image_size:
+            raise http.Error(
+                http.REQUESTED_RANGE_NOT_SATISFIABLE,
+                "Requested extents range is beyond end of image",
+                content_range="bytes */{}".format(image_size))
+
+        log.info(
+            "[%s] EXTENTS transfer=%s context=%s start=%s length=%s",
+            req.client_addr, ticket.transfer_id, context, start, length)
 
         with req.clock.run("extents"):
             try:
-                extents = [ext.to_dict()
-                           for ext in ctx.backend.extents(context=context)]
+                if length == 0:
+                    extents = []
+                else:
+                    extents = [
+                        ext.to_dict()
+                        for ext in ctx.backend.extents(
+                            context=context,
+                            offset=start,
+                            length=length)
+                    ]
             except errors.UnsupportedOperation as e:
                 raise http.Error(http.NOT_FOUND, str(e))
 
         resp.send_json(extents)
+
+
+def _query_integer(query, name, default=None):
+    value = query.get(name)
+    if value is None:
+        return default
+
+    try:
+        value = int(value)
+    except ValueError:
+        raise http.Error(
+            http.BAD_REQUEST,
+            "Invalid integer value for {}: {!r}".format(name, value))
+
+    if value < 0:
+        raise http.Error(
+            http.BAD_REQUEST,
+            "Invalid negative value for {}: {}".format(name, value))
+
+    return value

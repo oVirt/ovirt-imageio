@@ -101,6 +101,89 @@ def test_file_zero(srv, client, user_file, fmt, path):
     ]
 
 
+def test_file_zero_partial(srv, client, tmpfile):
+    size = 1024 * 1024
+    with open(str(tmpfile), "wb") as f:
+        f.truncate(size)
+
+    ticket = testutil.create_ticket(
+        url="file://{}".format(tmpfile), size=size)
+    srv.auth.add(ticket)
+
+    res = client.request(
+        "GET",
+        ("/images/%(uuid)s/extents"
+         "?context=zero&start=65536&length=65536") % ticket)
+    data = res.read()
+
+    assert res.status == 200
+    assert json.loads(data.decode("utf-8")) == [{
+        "start": 65536,
+        "length": 65536,
+        "zero": False,
+        "hole": False,
+    }]
+
+
+def test_file_zero_partial_to_end(srv, client, tmpfile):
+    size = 1024 * 1024
+    with open(str(tmpfile), "wb") as f:
+        f.truncate(size)
+
+    ticket = testutil.create_ticket(
+        url="file://{}".format(tmpfile), size=size)
+    srv.auth.add(ticket)
+
+    res = client.request(
+        "GET",
+        "/images/%(uuid)s/extents?start=983040" % ticket)
+    data = res.read()
+
+    assert res.status == 200
+    assert json.loads(data.decode("utf-8")) == [{
+        "start": 983040,
+        "length": 65536,
+        "zero": False,
+        "hole": False,
+    }]
+
+
+def test_file_zero_partial_past_end(srv, client, tmpfile):
+    size = 1024 * 1024
+    with open(str(tmpfile), "wb") as f:
+        f.truncate(size)
+
+    ticket = testutil.create_ticket(
+        url="file://{}".format(tmpfile), size=size)
+    srv.auth.add(ticket)
+
+    res = client.request(
+        "GET",
+        ("/images/%(uuid)s/extents"
+         "?start=983040&length=131072") % ticket)
+    res.read()
+
+    assert res.status == 416
+    assert res.getheader("content-range") == "bytes */1048576"
+
+
+def test_file_zero_partial_bad_start(srv, client, tmpfile):
+    size = 1024 * 1024
+    with open(str(tmpfile), "wb") as f:
+        f.truncate(size)
+
+    ticket = testutil.create_ticket(
+        url="file://{}".format(tmpfile), size=size)
+    srv.auth.add(ticket)
+
+    res = client.request(
+        "GET",
+        "/images/%(uuid)s/extents?start=bad" % ticket)
+    res.read()
+
+    assert res.status == 400
+
+
 def test_file_ticket_not_dirty(srv, client, tmpfile):
     with open(str(tmpfile), "wb") as f:
         f.truncate(65536)
